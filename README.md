@@ -3,8 +3,8 @@
 </p>
 
 <p align="center">
-  <strong>An easy to use off-policy synthetic data distillation engine for LLMs.</strong><br>
-  Turn YAML curriculum blueprints into gold-standard task benchmarks, and mill verifiable reasoning traces and multi-turn agent trajectories from any model with an OpenAI-compatible endpoint.
+  <strong>An off-policy data engine for fine-tuning and distilling language models.</strong><br>
+  Build task benchmarks, generate teacher-backed traces and tool trajectories, or capture local token probabilities from a GGUF model.
 </p>
 
 <p align="center">
@@ -23,29 +23,31 @@
 - [Overview](#-overview)
 - [Why sftmill?](#-why-sftmill)
 - [Architecture & Two-Stage Pipeline](#-architecture--two-stage-pipeline)
-- [Quickstart in 60 Seconds](#-quickstart-in-60-seconds)
+- [Quickstart](#-quickstart)
 - [Multi-Turn Hybrid-Reasoning (`user <> assistant`)](#-multi-turn-hybrid-reasoning-user--assistant)
 - [Verifiable Agent Trajectories & Sandboxed Tools](#-verifiable-agent-trajectories--sandboxed-tools)
 - [Declarative Curriculum Blueprints](#-declarative-curriculum-blueprints)
 - [Writing a curriculum](docs/writing_curricula.md)
 - [Multi-Harness Envelopes & Leak-Free Splitting](#-multi-harness-envelopes--leak-free-splitting)
 - [CLI Reference](#-cli-reference)
-- [Local llama.cpp Probability Capture](docs/local_logits.md)
+- [Local Generation and Token Probabilities](#-local-generation-and-token-probabilities)
 - [Python API Reference](#-python-api-reference)
 - [Repository Structure](#-repository-structure)
-- [Comprehensive Documentation](#-comprehensive-documentation)
+- [Guides](#-guides)
 - [License](#-license)
 
 ---
 
 ## 🌟 Overview
 
-**`sftmill`** is a high-throughput, modular data engine designed to generate custom Supervised Fine-Tuning (SFT) datasets through off-policy model distillation. Instead of relying on expensive human annotations or brittle web scrapers, `sftmill` allows researchers and engineers to define high-level educational curricula in declarative YAML and distill rich training corpora directly from any frontier or open-weights teacher model (such as DeepSeek-R1, Qwen 2.5, OpenAI o1/o3-mini/GPT-4o, or locally served vLLM/Ollama instances).
+**`sftmill`** turns declarative YAML curricula into task benchmarks and training data. Teacher-backed commands work with OpenAI-compatible endpoints, including hosted models and local servers. A separate local command runs GGUF models through llama.cpp and can save token-level probability data beside ordinary SFT output.
 
 `sftmill` natively produces:
 1. **Multi-Turn Hybrid-Reasoning Dialogues**: Multi-turn `user <> assistant` conversations capturing both latent internal chain-of-thought (`reasoning_content`) and polished conversational answers (`content`).
 2. **Autonomous Tool & Agent Trajectories**: Multi-step problem solving with real bash, python, file-editing, search, and directory navigation in hermetic sandboxes.
 3. **Verifiable Ground-Truth Code Fixes**: Tasks verified against unit tests (`verify: python3 check.py`) and exact post-edit filesystem states (`expect_files`).
+
+Choose the workflow that matches the data you need: `tasks` creates prompts, `generate` uses an OpenAI-compatible teacher for traces or trajectories, and `generate-local` uses a local GGUF model for traces with optional top-256 token probabilities. Local generation adds to the existing SFT flow; it does not replace it.
 
 ---
 
@@ -60,6 +62,7 @@
 | **Tool Format Lock-in** | Hardcoded to one provider | Multi-harness translation: OpenAI, Claude Code XML, Alice, custom |
 | **Evaluation Leakage** | Contaminated test splits | **Group Hashing**: sibling harnesses never cross train/val splits |
 | **Production Scale** | Memory-heavy arrays | Auto-partitioned sharded JSONL (`part-000000.jsonl`) with live streaming |
+| **Token Supervision** | SFT text only | Optional local top-256 token probabilities linked to each assistant turn |
 
 ---
 
@@ -112,25 +115,42 @@
  └────────────────────────────────────────────────────────┘
 ```
 
+Local generation uses the same synthesized `tasks.jsonl` but takes a different route:
+
+```text
+tasks.jsonl ──> generate-local ──> llama-server ──> accepted SFT JSONL
+                                          └───────> optional probability Parquet
+```
+
+It writes accepted SFT rows and can add a linked Parquet sidecar with token probabilities. It does not run tool trajectories; use teacher-backed `generate` for those.
+
 ---
 
-## 🚀 Quickstart in 60 Seconds
+## 🚀 Quickstart
 
 ### 1. Installation
 
-`sftmill` is lightweight and only requires Python 3.10+ and `pyyaml`.
+The teacher-backed Python workflows require Python 3.10+ and PyYAML. Local generation also needs a CMake installation and C++ compiler for its first bundled llama.cpp build. The build runs when you invoke `generate-local`, not during Python installation. Use `--server-path` if you already have a compatible `llama-server` executable. PyArrow is optional and is only needed for Parquet probability output.
 
 ```bash
 # Clone the repository
 git clone https://github.com/jackjusko/sftmill.git
 cd sftmill
 
-# Install in editable mode
+# Install the package for teacher-backed workflows
 pip install -e .
 
 # Or using uv (recommended for ultra-fast setup)
 uv pip install -e ".[dev]"
 ```
+
+For local probability sidecars, install PyArrow as well:
+
+```bash
+pip install -e '.[logits]'
+```
+
+The `logits` extra only adds the Parquet dependency. It does not install model weights or compile llama.cpp. To install both development tools and sidecar support, use `pip install -e '.[dev,logits]'`.
 
 ### 2. Synthesize Task Blueprints (Stage 1)
 
@@ -173,6 +193,32 @@ sftmill generate \
 ```
 
 > **Compatible with any OpenAI-style backend:** Works out of the box with **vLLM**, **Ollama**, **DeepSeek**, **Groq**, **OpenAI**, **SGLang**, or **LiteLLM**. Repeat `--base-url` for each server; `--model` is the same on every URL. Token streaming to the terminal is on only when the total number of jobs is 1.
+
+### Generate with a local GGUF model
+
+Use `generate-local` when the model is available as a local GGUF and you want local inference. This writes standard SFT JSONL without a probability sidecar:
+
+```bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/
+```
+
+To capture token probabilities as well, install the `logits` extra and add `--probs-out`:
+
+```bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/ \
+  --probs-out local_probabilities.parquet \
+  --temperature 0.8 \
+  --top-p 0.95 \
+  --seed 17
+```
+
+The command builds the bundled CPU server on first use. For a full example, GPU options, templates, sidecar fields, and storage estimates, see [Local generation and token probabilities](#-local-generation-and-token-probabilities).
 
 ---
 
@@ -366,6 +412,9 @@ sftmill tasks \
   --base-url <url> \
   --model <model_name> \
   [--api-key <key>] \
+  [--timeout 600] \
+  [--max-tokens 8192] \
+  [--stream | --no-stream] \
   [--temperature 0.7] \
   [--batch-size 5] \
   [--jobs 3] \
@@ -379,8 +428,13 @@ sftmill tasks \
 | `--base-url` | *required* | OpenAI-compatible API root. Repeat for each server (same `--model`). |
 | `--model` | *required* | Teacher model identifier (shared across every `--base-url`). |
 | `--api-key` | `None` | API key (or omit for local models). |
+| `--timeout` | `600` seconds | Request timeout. |
+| `--max-tokens` | `8192` | Maximum tokens requested per synthesis call. |
+| `--stream` / `--no-stream` | `--stream` | Stream a single teacher call to the terminal; parallel jobs suppress direct output. |
+| `--temperature` | `0.7` | Sampling temperature used for synthesized prompts. |
 | `--jobs` | `3` per URL | Categories in flight for the matching `--base-url`. One value applies to every URL; repeat once per URL to set each server. |
 | `--batch-size` | `5` | Tasks requested per synthesis prompt. |
+| `--progress-interval` | `30` seconds | Progress interval on stderr; `0` disables periodic updates. |
 
 ---
 
@@ -397,8 +451,11 @@ sftmill generate \
   [--api-key <key>] \
   [--kind trace|trajectory|both] \
   [--temperature 1.0] \
+  [--max-tokens 8192] \
   [--max-steps 4] \
   [--jobs 3] \
+  [--stream | --no-stream] \
+  [--timeout 600] \
   [--shard-size 1000] \
   [--progress-interval 30.0]
 ```
@@ -408,19 +465,61 @@ sftmill generate \
 | `--tasks` | *required* | Path to tasks JSONL file. |
 | `--out` | *required* | Output path (file `.jsonl` or directory for auto-sharding). |
 | `--base-url` | *required* | OpenAI-compatible API root. Repeat for each server (same `--model`). |
+| `--model` | *required* | Teacher model identifier shared across every `--base-url`. |
+| `--api-key` | `None` | Optional API key for the teacher endpoint. |
 | `--kind` | `both` | Filter by `trace`, `trajectory`, or `both`. |
+| `--temperature` | `1.0` | Sampling temperature for teacher responses. |
+| `--max-tokens` | `8192` | Maximum generated tokens requested per teacher response. |
 | `--max-steps` | `4` | Maximum tool-call rounds for trajectories. |
 | `--jobs` | `3` per URL | Teacher calls in flight for the matching `--base-url`. One value applies to every URL; repeat once per URL to set each server. |
+| `--stream` / `--no-stream` | `--stream` | Stream one teacher response to the terminal; parallel jobs suppress direct output. |
+| `--timeout` | `600` seconds | Request timeout. |
 | `--shard-size` | `1000` | Rows per shard file (`part-000000.jsonl`) when `--out` is a directory. |
-| `--progress-interval` | `30.0` | Seconds between stderr progress status lines. |
+| `--progress-interval` | `30` seconds | Progress interval on stderr; `0` disables periodic updates. |
 
 ---
 
-### Local llama.cpp generation and probability capture
+## 🦙 Local Generation and Token Probabilities
 
-The additional generate-local command writes trace SFT rows using a GGUF model and the bundled llama.cpp server. The server is built on first use; weights remain external.
+`sftmill generate-local` runs trace tasks against a GGUF model on your machine. It writes the same accepted trace rows as standard SFT JSONL generation. Add `--probs-out` when you also want a Parquet sidecar with per-token probabilities. This is an additional path: `sftmill tasks` and the teacher-backed `sftmill generate` command still work as before.
 
-~~~bash
+### Pick a workflow
+
+| Need | Command | Input model |
+|---|---|---|
+| Create task prompts from a curriculum | `sftmill tasks` | OpenAI-compatible teacher endpoint |
+| Generate SFT traces or tool trajectories | `sftmill generate` | OpenAI-compatible teacher endpoint |
+| Generate local trace SFT rows | `sftmill generate-local` | Local GGUF file |
+| Save token probabilities with local traces | `sftmill generate-local --probs-out …` | Local GGUF file and the optional `logits` dependency |
+
+Local generation reads synthesized task JSONL. It makes one rollout for each trace task, preserves multi-turn context, and applies the trace filters. It skips trajectory tasks; use teacher-backed `generate --kind trajectory` to collect tool trajectories.
+
+### Install for local generation
+
+The package includes a pinned llama.cpp source tree. The first `generate-local` run builds `llama-server` into the user cache; installing Python dependencies does not compile it. A CMake installation and C++ compiler are required for that build. CPU is the default backend. To use a prebuilt llama.cpp server, pass its executable with `--server-path` and skip the bundled build. On Linux and macOS, the default cache is `~/.cache/sftmill`; set `XDG_CACHE_HOME` to choose another root. Build and server logs are kept in that cache.
+
+Install PyArrow only when you want the Parquet sidecar:
+
+```bash
+pip install -e '.[logits]'
+```
+
+For a normal local run, a GGUF model is the only model file you need to supply:
+
+```bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/
+```
+
+This writes accepted rows as JSONL. Use a `.jsonl` path for a single file or a directory path for sharded files such as `part-000000.jsonl`. No probability sidecar is created unless `--probs-out` is set.
+
+### Capture token probabilities
+
+Install the optional dependency, then supply a `.parquet` path:
+
+```bash
 sftmill generate-local \
   --tasks tasks.jsonl \
   --model /models/model.gguf \
@@ -429,9 +528,142 @@ sftmill generate-local \
   --temperature 0.8 \
   --top-p 0.95 \
   --seed 17
-~~~
+```
 
-Omit --probs-out for SFT-only output. Parquet probability capture requires pip install 'sftmill[logits]'. See [the local workflow guide](docs/local_logits.md) and the [agent setup prompt](AGENT_SETUP_PROMPT.md). The existing teacher-backed tasks and generate commands are unchanged.
+The JSONL remains the standard SFT dataset. The sidecar contains one record per assistant response turn for each accepted example. `example_id` links each record to its JSONL row; `task_id`, optional `group_id`, and `turn_index` identify the task and response turn. Rejected traces do not get sidecar records.
+
+The Parquet row has these top-level fields:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `run_id` | string | Identifies the generation run. |
+| `example_id` | string | Joins this record to its SFT JSONL row. |
+| `task_id` | string | Synthesized task identifier. |
+| `group_id` | nullable string | Shared task group when present. |
+| `turn_index` | int32 | Zero-based assistant-turn index in the trace. |
+| `context_json` | large string | Serialized messages sent to the model for this turn. |
+| `generated_text` | large string | Text returned by the model. |
+| `stored_sft_text` | large string | Serialized assistant message written into the SFT row. |
+| `positions` | list of structs | Token IDs, probability values, and tail mass for generated positions. |
+
+Each position describes one generated token returned by llama.cpp. Prompt tokens are not recorded. EOS is retained when the server returns it in the token-probability sequence.
+
+If any assistant turn reaches `--max-tokens` and stops with a length limit, sftmill rejects the trace rather than saving a partial multi-turn example. A response that unexpectedly requests a tool is also rejected on this local trace path.
+
+### What the probability fields mean
+
+Each item in `positions` has these typed fields:
+
+| Field | Parquet type | Meaning |
+|---|---|---|
+| `token_id` | int32 | ID of the token the model generated at this position. |
+| `target_logprob` | float32 | Natural log of that generated token's probability. |
+| `top_token_ids` | list of int32 | IDs of up to 256 highest-probability candidates. |
+| `top_probs` | list of float16 | Full-vocabulary probability for each candidate ID. |
+| `tail_mass` | float32 | Remaining mass after storing the candidate probabilities as FP16. |
+
+The server returns probabilities from the full-vocabulary distribution before temperature and top-p sampling. The candidate probabilities are not renormalized over just the top 256. Their sum can be less than one; `tail_mass` represents the rest of the vocabulary. The generated token's ID and log-probability are saved separately even when that token is outside the candidate list. The target score is an annotation, not additional probability mass. `sum(top_probs) + tail_mass` is one to FP32 precision. For example, a generated token with probability `0.7` has a target log-probability of about `-0.357` (`ln(0.7)`).
+
+These are probabilities, not raw logits. The sidecar keeps token IDs so training or analysis code can map each value back to the model's vocabulary. The adjacent `.manifest.json` records the model filename and SHA-256, llama.cpp revision/build information, vocabulary size, chat-template fingerprint, backend, decoding settings, and sidecar row count.
+
+### Inspect a sidecar
+
+PyArrow can read the rows without loading the SFT JSONL into the same table:
+
+```python
+import pyarrow.parquet as pq
+
+table = pq.read_table("local_probabilities.parquet")
+row = table.slice(0, 1).to_pylist()[0]
+print(row["example_id"], row["task_id"], row["turn_index"])
+for position in row["positions"]:
+    print(
+        position["token_id"],
+        position["target_logprob"],
+        position["top_token_ids"][:5],
+        position["top_probs"][:5],
+        position["tail_mass"],
+    )
+```
+
+Join the sidecar record back to the SFT row with `example_id`:
+
+```python
+import pyarrow.parquet as pq
+from sftmill.dataset import iter_jsonl_dataset
+
+sidecar_rows = pq.read_table("local_probabilities.parquet").to_pylist()
+example_id = sidecar_rows[0]["example_id"]
+sft_rows = {
+    row["example_id"]: row
+    for row in iter_jsonl_dataset("local_sft/")
+}
+matching_sft_row = sft_rows[example_id]
+```
+
+### Plan storage
+
+For 256 candidates, the token fields contain about 1,548 bytes per generated token before list offsets, row metadata, and context text. That is about 155 MB per 100,000 generated tokens or 1.55 GB per million tokens before Parquet compression. Zstandard compression can reduce the file, but actual size depends on the model output and contexts. Check a representative run before planning a large capture.
+
+### Templates, hardware, and server options
+
+The GGUF must contain a chat template, or you must set `--chat-template` to a llama.cpp template name or a Jinja template file. If neither is available, generation stops with an error rather than silently selecting a fallback. `--disable-thinking` passes `enable_thinking=false` to templates that support that setting.
+
+The bundled server builds for CPU by default. Select a GPU backend when building llama.cpp:
+
+```bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/ \
+  --gpu-backend cuda \
+  --build-jobs 8 \
+  --ctx-size 8192
+```
+
+Supported build backends are `cpu`, `cuda`, `hip`, `metal`, and `vulkan`. GPU builds require the matching system toolchain. `--build-jobs` controls parallel compilation.
+
+An existing executable can be launched by sftmill instead:
+
+```bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/ \
+  --server-path /opt/llama.cpp/build/bin/llama-server \
+  --lora /models/adapter.gguf \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --ctx-size 8192
+```
+
+`--server-path` names an executable for sftmill to start and stop; it does not attach to a server already running. The optional LoRA adapter must be a GGUF file. KV cache types include `f32`, `f16`, `bf16`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, and `q5_1`.
+
+### `generate-local` options
+
+| Option | Default | Description |
+|---|---:|---|
+| `--tasks` | required | Synthesized task JSONL file. Only trace tasks are processed. |
+| `--model` | required | Path to a local GGUF model. Model weights are not bundled. |
+| `--out` | required | SFT JSONL file or output directory for shards. |
+| `--probs-out` | off | Optional `.parquet` sidecar path; requires `sftmill[logits]`. |
+| `--gpu-backend` | `cpu` | Build backend: `cpu`, `cuda`, `hip`, `metal`, or `vulkan`. |
+| `--build-jobs` | auto (up to 8) | Parallel CMake build jobs when using the bundled source. |
+| `--server-path` | bundled build | Existing `llama-server` executable to launch instead. |
+| `--lora` | none | Optional GGUF LoRA adapter. |
+| `--cache-type-k`, `--cache-type-v` | `f16` | KV cache types passed to llama-server. |
+| `--ctx-size` | server default | Optional context window size. |
+| `--chat-template` | GGUF metadata | Built-in llama.cpp template name or Jinja template file. |
+| `--temperature` | `1.0` | Sampling temperature. |
+| `--top-p` | `1.0` | Nucleus sampling threshold. |
+| `--seed` | random | Optional sampling seed. |
+| `--disable-thinking` | off | Pass `enable_thinking=false` to compatible templates. |
+| `--max-tokens` | `32768` | Maximum generated tokens per assistant turn. |
+| `--timeout` | `600` seconds | Request timeout. |
+| `--shard-size` | `1000` | SFT rows per shard when `--out` is a directory. |
+| `--progress-interval` | `30` seconds | Progress reporting interval; `0` disables periodic updates. |
+
+Use `sftmill generate-local --help` for the current option list. The [local workflow guide](docs/local_logits.md) has a compact setup reference, and [AGENT_SETUP_PROMPT.md](AGENT_SETUP_PROMPT.md) provides a copy-ready repo setup prompt.
 
 ## 🐍 Python API Reference
 
@@ -481,11 +713,12 @@ sftmill/
 │   └── tasks/
 │       ├── examples.jsonl        # Minimal reference tasks
 │       └── code_agent_test.jsonl # Pre-synthesized task benchmark
-├── docs/                         # In-depth architectural & technical documentation
+├── docs/                         # Workflow and technical guides
 │   ├── spec.md                   # Curriculum YAML specification
 │   ├── writing_curricula.md      # How to author a many-category mix
 │   ├── multi_turn_hybrid_reasoning.md # In-depth guide on multi-turn CoT distillation
 │   ├── agent_trajectories.md     # Sandboxing, workspace tools & verification
+│   ├── local_logits.md           # GGUF local generation and probability sidecars
 │   └── architecture.md           # Concurrency, data flow & system design
 ├── src/sftmill/
 │   ├── cli.py                    # Command-line interface
@@ -494,57 +727,65 @@ sftmill/
 │   ├── identity.py               # Default student system for open traces
 │   ├── progress.py               # Live background status reporting
 │   ├── schema.py                 # Message and tool validation
+│   ├── local_llama.py            # Build/launch llama-server and call local inference API
+│   ├── logits_dataset.py         # Typed Parquet token-probability sidecar
 │   ├── generate/
 │   │   ├── filters.py            # Exact/contains/prose acceptance filters
 │   │   ├── interpret.py          # Reasoning extraction & call normalization
+│   │   ├── local_traces.py       # Local one-response-per-turn trace generation
 │   │   ├── synthesize_tasks.py   # Stage 1 synthesis engine
 │   │   ├── traces.py             # Stage 2 reasoning traces & multi-turn loop
 │   │   └── trajectories.py       # Stage 2 tool execution & workspace sandbox
+│   ├── _vendor/llama.cpp/        # Pinned llama.cpp source used for local builds
 │   ├── teachers/
 │   │   └── openai_compat.py      # OpenAI-compatible streaming SSE client
 │   └── tools/
 │       ├── python_sandbox.py     # Isolated timeout-capped Python runner
 │       └── workspace.py          # Hermetic file/bash/search workspace
-├── tests/                        # Comprehensive test suite
+├── tests/                        # Automated tests
 │   ├── test_cli.py
 │   ├── test_dataset.py
 │   ├── test_generate.py
+│   ├── test_local_logits.py      # Token records, Parquet, local traces
+│   ├── test_external_local_server.py # Existing server options
 │   ├── test_instruct_mix.py
 │   ├── test_progress.py
 │   ├── test_sandbox.py
 │   ├── test_synthesize_tasks.py
 │   └── test_workspace_tools.py
 ├── pyproject.toml                # Project packaging & dependency specifications
+├── AGENT_SETUP_PROMPT.md         # Copy-ready setup prompt for coding agents
 ├── CONTRIBUTING.md               # Contribution and testing guidelines
 └── LICENSE                       # Apache License 2.0
 ```
 
 ---
 
-## 📚 Comprehensive Documentation
+## 📚 Guides
 
 - 📖 **[Curriculum Specification](docs/spec.md)**: Schema rules, category options, match modes, and synthesis shapes.
 - ✍️ **[Writing a curriculum](docs/writing_curricula.md)**: Example YAMLs, LLM authoring workflow, and why you need many categories.
 - 🧠 **[Multi-Turn Hybrid-Reasoning Guide](docs/multi_turn_hybrid_reasoning.md)**: Deep dive into multi-turn chain-of-thought distillation and fine-tuning recipes.
 - 🛠 **[Agent Trajectories & Tool Use](docs/agent_trajectories.md)**: Sandboxed workspace tools, test execution (`check.py`), and harness envelopes.
+- 🦙 **[Local Generation and Token Probabilities](docs/local_logits.md)**: GGUF setup, templates, token records, and Parquet output.
 - 🏛 **[Architecture & System Design](docs/architecture.md)**: Internal dataflow, concurrency model, and leak-free group partitioning.
+- 🧰 **[Agent Setup Prompt](AGENT_SETUP_PROMPT.md)**: Copy-ready setup instructions for the full repository and optional local workflow.
 
 ---
 
 ## 🧪 Testing
 
-`sftmill` includes a test suite covering the entire pipeline. No GPU is required:
+The tests run without a GPU, model weights, or live teacher requests. Install the development and Parquet extras, then run:
 
 ```bash
-# Run all tests
-pytest
-
-# Or via uv
-uv run --with pytest pytest
+pip install -e '.[dev,logits]'
+pytest -q
 ```
 
-```text
-============================== 98 passed in 3.07s ==============================
+With uv:
+
+```bash
+uv run --extra dev --extra logits pytest -q
 ```
 
 ---
