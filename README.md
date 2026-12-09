@@ -30,6 +30,7 @@
 - [Writing a curriculum](docs/writing_curricula.md)
 - [Multi-Harness Envelopes & Leak-Free Splitting](#-multi-harness-envelopes--leak-free-splitting)
 - [CLI Reference](#-cli-reference)
+- [Local llama.cpp Probability Capture](docs/local_logits.md)
 - [Python API Reference](#-python-api-reference)
 - [Repository Structure](#-repository-structure)
 - [Comprehensive Documentation](#-comprehensive-documentation)
@@ -414,6 +415,23 @@ sftmill generate \
 | `--progress-interval` | `30.0` | Seconds between stderr progress status lines. |
 
 ---
+
+### Local llama.cpp generation and probability capture
+
+The additional generate-local command writes trace SFT rows using a GGUF model and the bundled llama.cpp server. The server is built on first use; weights remain external.
+
+~~~bash
+sftmill generate-local \
+  --tasks tasks.jsonl \
+  --model /models/model.gguf \
+  --out local_sft/ \
+  --probs-out local_probabilities.parquet \
+  --temperature 0.8 \
+  --top-p 0.95 \
+  --seed 17
+~~~
+
+Omit --probs-out for SFT-only output. Parquet probability capture requires pip install 'sftmill[logits]'. See [the local workflow guide](docs/local_logits.md) and the [agent setup prompt](AGENT_SETUP_PROMPT.md). The existing teacher-backed tasks and generate commands are unchanged.
 
 ## 🐍 Python API Reference
 

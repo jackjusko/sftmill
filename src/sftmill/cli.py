@@ -3,15 +3,27 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import sys
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from pathlib import Path
 
 from sftmill.dataset import JsonlDatasetWriter
+from sftmill.generate.local_traces import generate_local_trace
 from sftmill.generate.synthesize_tasks import synthesize_tasks
 from sftmill.generate.traces import generate_trace
 from sftmill.generate.trajectories import generate_trajectory
+from sftmill.local_llama import (
+    LlamaChatClient,
+    LlamaServerError,
+    LocalLlamaServer,
+    sha256_file,
+)
+from sftmill.logits_dataset import ProbabilityParquetWriter, require_pyarrow
 from sftmill.log import configure_logging
 from sftmill.progress import ProgressReporter
 from sftmill.schema import load_jsonl
@@ -199,6 +211,146 @@ def cmd_generate(args) -> int:
     return 0
 
 
+def cmd_generate_local(args) -> int:
+    """Generate local trace SFT rows and an optional token-probability sidecar."""
+    log = logging.getLogger("sftmill.generate.local")
+    if args.temperature < 0:
+        log.error("--temperature must be non-negative")
+        return 2
+    if not 0.0 < args.top_p <= 1.0:
+        log.error("--top-p must be greater than 0 and at most 1")
+        return 2
+    if args.max_tokens < 1:
+        log.error("--max-tokens must be positive")
+        return 2
+    if args.build_jobs is not None and args.build_jobs < 1:
+        log.error("--build-jobs must be positive")
+        return 2
+    if args.probs_out:
+        try:
+            require_pyarrow()
+        except RuntimeError as exc:
+            log.error("%s", exc)
+            return 2
+
+    tasks = load_jsonl(args.tasks)
+    selected = [task for task in tasks if task.get("kind", "trace") == "trace"]
+    run_id = uuid.uuid4().hex
+    progress = ProgressReporter("generate-local", interval=args.progress_interval)
+    progress.set(total=len(selected), processed=0, kept=0, failed=0)
+    progress.start()
+    written = 0
+    probability_rows = 0
+    try:
+        with LocalLlamaServer(
+            args.model,
+            backend=args.gpu_backend,
+            build_jobs=args.build_jobs,
+            server_path=args.server_path,
+            lora_path=args.lora,
+            cache_type_k=args.cache_type_k,
+            cache_type_v=args.cache_type_v,
+            ctx_size=args.ctx_size,
+            chat_template=args.chat_template,
+        ) as server:
+            manifest = None
+            if args.probs_out:
+                model_path = Path(args.model).expanduser().resolve()
+                template_text = str(server.props.get("chat_template") or "")
+                manifest = {
+                    "schema_version": "top-probabilities-v1",
+                    "run_id": run_id,
+                    "model_filename": model_path.name,
+                    "model_size_bytes": model_path.stat().st_size,
+                    "model_sha256": sha256_file(model_path),
+                    "llama_cpp_commit": server.server_commit,
+                    "llama_cpp_build_info": server.props.get("build_info"),
+                    "llama_cpp_server_path": str(server.server_executable),
+                    "lora_path": str(server.lora_path) if server.lora_path else None,
+                    "build_backend": args.gpu_backend,
+                    "cache_type_k": args.cache_type_k,
+                    "cache_type_v": args.cache_type_v,
+                    "ctx_size": args.ctx_size,
+                    "vocab_size": server.vocab_size,
+                    "chat_template_source": server.chat_template_source,
+                    "chat_template_sha256": hashlib.sha256(
+                        template_text.encode("utf-8")
+                    ).hexdigest(),
+                    "generation": {
+                        "temperature": args.temperature,
+                        "top_p": args.top_p,
+                        "seed": args.seed,
+                        "max_tokens": args.max_tokens,
+                            "chat_template_kwargs": (
+                                {"enable_thinking": False} if args.disable_thinking else {}
+                            ),
+                        "probability_source": "full-vocabulary pre-sampling softmax",
+                        "top_k": 256,
+                        "post_sampling_probs": False,
+                    },
+                }
+            probability_context = (
+                ProbabilityParquetWriter(args.probs_out, manifest)
+                if args.probs_out
+                else nullcontext(None)
+            )
+            client = LlamaChatClient(
+                server.base_url,
+                capture_probs=bool(args.probs_out),
+                temperature=args.temperature,
+                top_p=args.top_p,
+                seed=args.seed,
+                max_tokens=args.max_tokens,
+                chat_template_kwargs=(
+                    {"enable_thinking": False} if args.disable_thinking else None
+                ),
+                timeout=args.timeout,
+            )
+            with probability_context as probability_writer:
+                with JsonlDatasetWriter(args.out, shard_size=args.shard_size) as writer:
+                    for index, task in enumerate(selected):
+                        task_id = str(task.get("id") or task.get("task_id") or index)
+                        example_id = f"{run_id}:{index:08d}:{task_id}"
+                        try:
+                            example, turn_rows = generate_local_trace(
+                                task,
+                                client,
+                                run_id=run_id,
+                                example_id=example_id,
+                                capture_probs=bool(args.probs_out),
+                            )
+                        except LlamaServerError:
+                            raise
+                        except Exception:
+                            log.exception("local generation failed task=%s", task_id)
+                            progress.bump("failed")
+                            progress.bump("processed")
+                            progress.set(last=task_id)
+                            continue
+                        progress.bump("processed")
+                        progress.set(last=task_id)
+                        if example is None:
+                            continue
+                        if probability_writer is not None:
+                            for turn_row in turn_rows:
+                                probability_writer.write(turn_row)
+                            probability_rows += len(turn_rows)
+                        writer.write(example)
+                        written += 1
+                        progress.bump("kept")
+                        progress.set(written=written)
+                        log.info("local trace kept task=%s total=%s", task_id, written)
+        log.info("local model server stopped")
+    except (LlamaServerError, OSError, ValueError, RuntimeError) as exc:
+        log.error("local generation could not continue: %s", exc)
+        return 2
+    finally:
+        progress.stop()
+    suffix = f"; wrote {probability_rows} probability turns to {args.probs_out}" if args.probs_out else ""
+    print(f"wrote {written} SFT rows under {args.out}{suffix}", flush=True)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sftmill")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="more logging (-vv for debug)")
@@ -229,6 +381,78 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds between progress lines on stderr (0 disables periodic reports)",
     )
     generate.set_defaults(func=cmd_generate)
+
+    local_generate = sub.add_parser(
+        "generate-local",
+        help="generate trace SFT rows with a local llama.cpp server",
+    )
+    local_generate.add_argument("--tasks", required=True)
+    local_generate.add_argument("--out", required=True)
+    local_generate.add_argument("--model", required=True, help="path to a local GGUF model")
+    local_generate.add_argument(
+        "--probs-out",
+        default=None,
+        help="optional Parquet sidecar path for top-256 per-token probabilities",
+    )
+    local_generate.add_argument(
+        "--gpu-backend",
+        choices=["cpu", "cuda", "hip", "metal", "vulkan"],
+        default="cpu",
+        help="backend used when building llama.cpp (default: cpu)",
+    )
+    local_generate.add_argument(
+        "--build-jobs",
+        type=int,
+        default=None,
+        help="parallel C++ build jobs when llama.cpp has not been built yet",
+    )
+    local_generate.add_argument(
+        "--server-path",
+        default=None,
+        help="use this existing llama-server executable instead of building the bundled source",
+    )
+    local_generate.add_argument(
+        "--lora",
+        default=None,
+        help="optional GGUF LoRA adapter to load alongside the GGUF model",
+    )
+    cache_types = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"]
+    local_generate.add_argument(
+        "--cache-type-k",
+        choices=cache_types,
+        default="f16",
+        help="K cache type passed to llama-server (default: f16)",
+    )
+    local_generate.add_argument(
+        "--cache-type-v",
+        choices=cache_types,
+        default="f16",
+        help="V cache type passed to llama-server (default: f16)",
+    )
+    local_generate.add_argument(
+        "--ctx-size",
+        type=int,
+        default=None,
+        help="optional context window size passed to llama-server",
+    )
+    local_generate.add_argument(
+        "--chat-template",
+        default=None,
+        help="llama.cpp built-in template name or path to a Jinja template file",
+    )
+    local_generate.add_argument("--temperature", type=float, default=1.0)
+    local_generate.add_argument("--top-p", type=float, default=1.0)
+    local_generate.add_argument("--seed", type=int, default=None)
+    local_generate.add_argument(
+        "--disable-thinking",
+        action="store_true",
+        help="pass enable_thinking=false to compatible chat templates",
+    )
+    local_generate.add_argument("--max-tokens", type=int, default=32768)
+    local_generate.add_argument("--timeout", type=float, default=600)
+    local_generate.add_argument("--shard-size", type=int, default=1000)
+    local_generate.add_argument("--progress-interval", type=float, default=30.0)
+    local_generate.set_defaults(func=cmd_generate_local)
 
     tasks = sub.add_parser("tasks", help="synthesize tasks.jsonl from a curriculum YAML")
     tasks.add_argument("--curriculum", required=True)

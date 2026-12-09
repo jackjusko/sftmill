@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sftmill"
 version = "0.1.0"
-description = "Industrial-grade engine for distilling off-policy SFT datasets and multi-turn hybrid-reasoning agent trajectories from OpenAI-compatible teachers."
+description = "Engine for distilling SFT datasets and agent traces from OpenAI-compatible teachers or local llama.cpp models."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [
@@ -20,7 +20,9 @@ keywords = [
     "agent-trajectories",
     "openai-compatible",
     "tool-use",
-    "curriculum-learning"
+    "curriculum-learning",
+    "local-inference",
+    "token-probabilities"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -46,12 +48,16 @@ Documentation = "https://github.com/jackjusko/sftmill#readme"
 
 [project.optional-dependencies]
 dev = ["pytest"]
+logits = ["pyarrow>=16"]
 
 [project.scripts]
 sftmill = "sftmill.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+sftmill = ["_vendor/llama.cpp/*", "_vendor/llama.cpp/**/*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

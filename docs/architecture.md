@@ -66,6 +66,13 @@ This document details the internal design and data flow of `sftmill`.
 
 ## 2. Component Breakdown
 
+Optional local trace flow:
+
+~~~text
+tasks.jsonl -> sftmill generate-local -> bundled llama-server -> graded SFT JSONL
+                                             └-> optional token-probability Parquet
+~~~
+
 ### 2.1 Curriculum Loader (`sftmill.generate.synthesize_tasks.load_curriculum`)
 - Parses and strictly validates YAML curricula.
 - Enforces presence of required keys (`id`, `count`, `kind`, `match`, `template`).
@@ -120,6 +127,12 @@ Open `generate` traces save the student system on the SFT row. The teacher call 
 - Gracefully handles SIGINT/SIGTERM without corrupting open files.
 
 ---
+
+### 2.9 Local llama.cpp Trace Runner
+- sftmill generate-local starts a managed local llama-server built from the pinned source tree on first use.
+- The local runner handles trace tasks, applies the existing trace filters, and writes standard SFT JSONL. Tool trajectories remain on the teacher-backed command.
+- Optional --probs-out requests pre-sampling per-token probabilities and writes one Parquet record per accepted assistant response turn. The sidecar records token IDs, FP16 candidate probabilities, FP32 target log-probabilities and tail mass, with a run manifest.
+- The existing llama.cpp server API already emits generated and candidate token IDs with log-probabilities; sftmill adapts the response without carrying a custom inference patch.
 
 ## 3. Data Integrity & Leak Prevention
 
